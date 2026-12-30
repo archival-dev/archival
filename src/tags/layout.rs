@@ -9,8 +9,7 @@ use liquid_core::ValueView;
 use liquid_core::{runtime::StackFrame, Runtime};
 use liquid_core::{Error, Result};
 use liquid_core::{ParseTag, TagReflection, TagTokenIter};
-use once_cell::sync::Lazy;
-use regex::Regex;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io::Write;
 
@@ -138,13 +137,18 @@ impl Renderable for Layout {
     }
 }
 
-static SNIP_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(&format!("{}(?<content>[\\s\\S]*)", SNIP_SENTINEL)).unwrap());
-pub fn post_process(mut rendered: String) -> String {
-    if let Some(captured) = SNIP_RE.captures(&rendered) {
-        rendered = rendered.replace(CONTENT_SENTINEL, &captured["content"]);
+pub fn post_process(rendered: String) -> String {
+    // Layouts render before their callers, so the outermost layout comes first
+    // and the page body comes last. Fill each layer's slots with its child only.
+    let Some((layouts, page)) = rendered.rsplit_once(SNIP_SENTINEL) else {
+        return rendered;
+    };
+
+    let mut content = Cow::Borrowed(page);
+    for layout in layouts.rsplit(SNIP_SENTINEL) {
+        content = Cow::Owned(layout.replace(CONTENT_SENTINEL, &content));
     }
-    SNIP_RE.replace(&rendered, "").into()
+    content.into_owned()
 }
 
 #[cfg(test)]
@@ -201,9 +205,40 @@ mod test {
                 "example_var.liquid" => Some(r#"{{example_var}}{{ page_content }}"#.into()),
                 "example_multi_var.liquid" => Some(r#"{{example_var}} {{example}}{{ page_content }}"#.into()),
                 "example_json.json" => Some(r#"{"var": "{{example_var}}", "content": "{{example}}{{ page_content }}"}"#.into()),
+                "base" => Some("<main>{{heading}}:{{page_content}}</main>".into()),
+                "section" => Some("{% layout 'base' heading:title %}<section>{{page_content}}</section>".into()),
+                "article" => Some("{% layout 'section' %}<article>{{page_content}}</article>".into()),
                 _ => None
             }
         }
+    }
+
+    #[test]
+    fn nested_layouts_wrap_the_page_from_the_inside_out() -> Result<()> {
+        let options = options();
+        let template = "{% layout 'article' title:'News' %}first\nsecond".to_template(&options)?;
+        let partials = partials::OnDemandCompiler::<TestSource>::empty()
+            .compile(::std::sync::Arc::new(options))?;
+        let runtime = RuntimeBuilder::new()
+            .set_partials(partials.as_ref())
+            .build();
+
+        assert_eq!(
+            post_process(template.render(&runtime)?),
+            "<main>News:<section><article>first\nsecond</article></section></main>"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_layouts_can_omit_or_repeat_page_content() {
+        let rendered = format!(
+            "[{CONTENT_SENTINEL}]{SNIP_SENTINEL}({CONTENT_SENTINEL},{CONTENT_SENTINEL}){SNIP_SENTINEL}body"
+        );
+        assert_eq!(post_process(rendered), "[(body,body)]");
+
+        let rendered = format!("[{CONTENT_SENTINEL}]{SNIP_SENTINEL}fixed{SNIP_SENTINEL}body");
+        assert_eq!(post_process(rendered), "[fixed]");
     }
 
     #[test]
